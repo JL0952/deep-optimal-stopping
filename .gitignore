@@ -1,0 +1,14 @@
+# Python virtual environment and cache
+.venv/
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store
+
+# Course materials and paper (not redistributed)
+*.pdf
+*.docx
+
+# Personal notes
+work_plan.md
