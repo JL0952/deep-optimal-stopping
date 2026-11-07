@@ -21,12 +21,16 @@ fresh batch of paths at every step for every date.
 """
 
 import time
+from pathlib import Path
 
 import torch
 
 from simulate import simulate_paths
 from payoff import payoff_matrix, mc_mean_and_se
 from network import StoppingNet, make_features
+
+# Trained weights are stored here (not tracked by git; they can be regenerated)
+MODEL_DIR = Path(__file__).resolve().parent.parent / "results" / "models"
 
 
 def features_at(paths, g, n):
@@ -106,6 +110,42 @@ def train_networks(d, s0, r, delta, sigma, T, N, K,
         if verbose:
             print(f"  date n = {n}: final batch reward = {-loss.item():7.3f}"
                   f"   time {time.time() - t0:5.1f}s")
+    return nets
+
+
+def save_networks(nets, path):
+    """Save the trained weights of all dates to one file."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save({n: net.state_dict() for n, net in nets.items()}, path)
+
+
+def load_networks(path, d, hidden=None):
+    """Load networks saved by save_networks; returned in eval mode."""
+    states = torch.load(path)
+    nets = {}
+    for n, state in states.items():
+        net = StoppingNet(d, hidden=hidden)
+        net.load_state_dict(state)
+        net.eval()
+        nets[n] = net
+    return nets
+
+
+def get_networks(d, s0, r, delta, sigma, T, N, K, seed=0, hidden=None,
+                 model_dir=MODEL_DIR):
+    """Load trained networks from disk if available, otherwise train and save."""
+    name = f"d{d}_s0{s0:g}_h{hidden or d + 40}_seed{seed}.pt"
+    path = Path(model_dir) / name
+    if path.exists():
+        print(f"Loading trained networks from {path}")
+        return load_networks(path, d, hidden)
+    print(f"Training networks (will be saved to {path})")
+    t0 = time.time()
+    nets = train_networks(d, s0, r, delta, sigma, T, N, K,
+                          hidden=hidden, seed=seed)
+    print(f"Training time {time.time() - t0:.1f}s")
+    save_networks(nets, path)
     return nets
 
 
