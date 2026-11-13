@@ -20,6 +20,7 @@ Choices not given in the paper: the learning rate schedule, and drawing a
 fresh batch of paths at every step for every date.
 """
 
+import json
 import time
 from pathlib import Path
 
@@ -134,9 +135,11 @@ def load_networks(path, d, hidden=None):
 
 def get_networks(d, s0, r, delta, sigma, T, N, K, seed=0, hidden=None,
                  model_dir=MODEL_DIR):
-    """Load trained networks from disk if available, otherwise train and save."""
-    name = f"d{d}_s0{s0:g}_h{hidden or d + 40}_seed{seed}.pt"
-    path = Path(model_dir) / name
+    """
+    Load trained networks from disk if available, otherwise train and save.
+    The training time is stored next to the weights in a small .json file.
+    """
+    path = model_path(d, s0, seed, hidden, model_dir)
     if path.exists():
         print(f"Loading trained networks from {path}")
         return load_networks(path, d, hidden)
@@ -144,9 +147,24 @@ def get_networks(d, s0, r, delta, sigma, T, N, K, seed=0, hidden=None,
     t0 = time.time()
     nets = train_networks(d, s0, r, delta, sigma, T, N, K,
                           hidden=hidden, seed=seed)
-    print(f"Training time {time.time() - t0:.1f}s")
+    seconds = time.time() - t0
+    print(f"Training time {seconds:.1f}s")
     save_networks(nets, path)
+    path.with_suffix(".json").write_text(json.dumps({"train_seconds": seconds}))
     return nets
+
+
+def model_path(d, s0, seed=0, hidden=None, model_dir=MODEL_DIR):
+    """File name of the cached networks for one setting."""
+    return Path(model_dir) / f"d{d}_s0{s0:g}_h{hidden or d + 40}_seed{seed}.pt"
+
+
+def training_seconds(d, s0, seed=0, hidden=None, model_dir=MODEL_DIR):
+    """Training time recorded by get_networks, or None if not recorded."""
+    info = model_path(d, s0, seed, hidden, model_dir).with_suffix(".json")
+    if not info.exists():
+        return None
+    return json.loads(info.read_text())["train_seconds"]
 
 
 # ---------------------------------------------------------------------------

@@ -193,4 +193,4 @@ if __name__ == "__main__":
     print(f"         point estimate (L+U)/2 = {point:.3f}"
           f"   95% CI = [{lo:.3f}, {hi:.3f}]")
     print("Paper    L = 13.895   U = 13.903   point = 13.899"
-          "   95% CI = [13.880, 13.906]   literature 13.902")
+          "   95% CI = [13.880, 13.910]   literature 13.902")
