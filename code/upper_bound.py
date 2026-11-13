@@ -1,7 +1,8 @@
 """
-upper_bound.py -- Upper bound U for the option price (Section 3.2, pages 10-12).
+upper_bound.py -- Upper bound U for the option price (Section 3.2, pages 10-12)
+and the confidence interval (Section 3.3, page 13).
 
-Part 1 (this file so far): continuation values.
+Part 1: continuation values.
 
 For an outer path z and a date n, the continuation value is
     C_n = E[ g(tau_{n+1}, X_{tau_{n+1}}) | X_n = z_n ],
@@ -10,6 +11,18 @@ trained decisions f_{n+1}, ..., f_N. There is no formula for it, so it is
 estimated by nested simulation (page 11): from the point z_n, simulate J
 continuation paths for dates n+1, ..., N, follow the trained decisions on each
 of them, and average the payoffs collected.
+
+Part 2: the martingale M and the upper bound (eqs. 17-18).
+
+The value of holding the option on date n under the trained rule is
+    V_n = f_n g_n + (1 - f_n) C_n        (stop: take g_n; continue: worth C_n)
+and the "luck" on date n is what it is actually worth minus what was expected
+the day before:
+    M_0 = 0,   M_n - M_{n-1} = V_n - C_{n-1},   n = 1, ..., N.
+Then U = E[ max_n (g_n - M_n) ] is an upper bound for the price.
+
+Part 3: confidence interval (eq. 19)
+    [ L - z * se_L ,  U + z * se_U ],   z = 1.96 for 95%.
 """
 
 import time
@@ -17,8 +30,8 @@ import time
 import torch
 
 from simulate import simulate_paths
-from payoff import payoff_matrix
-from train import payoff_if_continue
+from payoff import payoff_matrix, mc_mean_and_se
+from train import features_at, payoff_if_continue
 
 
 def simulate_from(start, n, J, r, delta, sigma, T, N, seed):
@@ -72,6 +85,52 @@ def continuation_values(nets, z, r, delta, sigma, T, N, K, J,
     return C
 
 
+@torch.no_grad()
+def martingale(nets, z, g, C):
+    """
+    Luck process M on every outer path, eq. (18).
+
+    z : outer paths (K_U, N + 1, d);  g : payoffs (K_U, N + 1);  C : (K_U, N)
+    Returns M of shape (K_U, N + 1), double precision, with M[:, 0] = 0.
+    """
+    K_U, N = C.shape
+    g = g.double()
+    M = torch.zeros(K_U, N + 1, dtype=torch.float64)
+    for n in range(1, N + 1):
+        if n < N:
+            f = nets[n].decide(features_at(z, g.float(), n)).double()
+            value_today = f * g[:, n] + (1.0 - f) * C[:, n]
+        else:
+            value_today = g[:, N]  # must stop at the last date (f_N = 1)
+        M[:, n] = M[:, n - 1] + value_today - C[:, n - 1]
+    return M
+
+
+@torch.no_grad()
+def upper_bound(nets, d, s0, r, delta, sigma, T, N, K,
+                K_U=1024, J=16_384, seed=2_000_000_011):
+    """
+    Monte Carlo estimate of U = E[ max_n (g_n - M_n) ] (eq. 17).
+
+    Returns a dict with the estimate, its standard error and the pieces used.
+    """
+    z = simulate_paths(K_U, d=d, s0=s0, r=r, delta=delta, sigma=sigma,
+                       T=T, N=N, seed=seed)
+    g = payoff_matrix(z, K, r, T, N)
+    C = continuation_values(nets, z, r, delta, sigma, T, N, K, J,
+                            seed=seed + 1_000_000_000)
+    M = martingale(nets, z, g, C)
+    per_path = (g.double() - M).max(dim=1).values
+    est, se = mc_mean_and_se(per_path)
+    return {"U": est, "se": se, "z": z, "g": g, "C": C, "M": M,
+            "per_path": per_path}
+
+
+def confidence_interval(L, se_L, U, se_U, z=1.96):
+    """Eq. (19): left end from the lower bound, right end from the upper bound."""
+    return L - z * se_L, U + z * se_U
+
+
 # ---------------------------------------------------------------------------
 # Self-checks: run `python code/upper_bound.py`
 # ---------------------------------------------------------------------------
@@ -79,44 +138,59 @@ if __name__ == "__main__":
     import math
     from payoff import max_call_two_assets_price
     from train import get_networks
+    from lower_bound import lower_bound
 
     r, delta, sigma, T, N, K = 0.05, 0.10, 0.20, 3.0, 9, 100.0
     d, s0 = 2, 100.0
     nets = get_networks(d, s0, r, delta, sigma, T, N, K, seed=0)
 
-    # A few outer paths, independent of training and of the lower bound
-    K_U, J = 8, 16_384
-    z = simulate_paths(K_U, d=d, s0=s0, r=r, delta=delta, sigma=sigma,
-                       T=T, N=N, seed=2_000_000_011)
-
-    t0 = time.time()
-    C = continuation_values(nets, z, r, delta, sigma, T, N, K, J,
-                            seed=3_000_000_000)
-    print(f"Continuation values for {K_U} outer paths, J = {J}:"
-          f" {time.time() - t0:.1f}s")
-
     # Check 1: at date N-1 = 8 the only continuation is to stop at N = 9,
     # so C_8 = discounted European max-call with 1/3 year left (closed form).
+    z = simulate_paths(4, d=d, s0=s0, r=r, delta=delta, sigma=sigma,
+                       T=T, N=N, seed=2_000_000_011)
+    C = continuation_values(nets, z, r, delta, sigma, T, N, K, 16_384,
+                            seed=3_000_000_000)
     t8 = (N - 1) * T / N
-    print("\nCheck 1  C_8 versus closed form (discounted to time 0)")
+    print("Check 1  C_8 by nested simulation versus closed form")
     for k in range(4):
         x1, x2 = z[k, N - 1].tolist()
         exact = math.exp(-r * t8) * max_call_two_assets_price(
             x1, x2, K, r, delta, delta, sigma, sigma, 0.0, T - t8)
-        print(f"   path {k}: z_8 = ({x1:6.2f}, {x2:6.2f})   "
-              f"nested MC = {C[k, N - 1]:7.3f}   closed form = {exact:7.3f}")
+        print(f"   z_8 = ({x1:6.2f}, {x2:6.2f})   nested MC = {C[k, N - 1]:7.3f}"
+              f"   closed form = {exact:7.3f}")
 
-    # Check 2: at date 0 every outer path is at (100, 100), so C_0 is the
-    # value of following the trained rule from the start = the lower bound.
-    print(f"\nCheck 2  C_0 on all {K_U} paths: "
-          + ", ".join(f"{c:.3f}" for c in C[:, 0].tolist()))
-    print(f"         average {C[:, 0].mean():.3f}   lower bound L = 13.885"
-          f"   (each uses only {J} paths, so +-0.2 is normal)")
+    # Upper bound with the paper's sizes K_U = 1,024 and J = 16,384
+    t0 = time.time()
+    res = upper_bound(nets, d, s0, r, delta, sigma, T, N, K)
+    t_U = time.time() - t0
 
-    # Show one outer path with its payoffs and continuation values
-    g = payoff_matrix(z, K, r, T, N)
-    print("\nOuter path 0: date, prices, payoff g_n, continuation value C_n")
-    for n in range(N + 1):
-        a, b = z[0, n].tolist()
-        c = f"{C[0, n]:7.3f}" if n < N else "      -"
-        print(f"   n = {n}   ({a:6.2f}, {b:6.2f})   g = {g[0, n]:7.3f}   C = {c}")
+    # Check 2: C_0 should equal the lower bound (all paths start at x0)
+    print(f"\nCheck 2  average C_0 = {res['C'][:, 0].mean():.3f}"
+          f"   lower bound about 13.885")
+
+    # Check 3: the luck M averages to zero on every date
+    M = res["M"]
+    worst = max(abs(M[:, n].mean().item()) / (M[:, n].std().item()
+                / math.sqrt(M.shape[0])) for n in range(1, N + 1))
+    print("Check 3  average luck M_n per date: "
+          + ", ".join(f"{M[:, n].mean():+.2f}" for n in range(1, N + 1)))
+    print(f"         largest |mean| / se = {worst:.2f}   (below about 3 means"
+          f" consistent with zero)")
+
+    # Check 4: pure hindsight (no luck subtracted) is a much looser bound
+    hindsight = res["g"].double().max(dim=1).values.mean().item()
+    print(f"Check 4  hindsight max g = {hindsight:.3f}"
+          f"   with luck subtracted U = {res['U']:.3f}")
+
+    # Lower bound and confidence interval, in the format of Table 1
+    t0 = time.time()
+    lb = lower_bound(nets, d, s0, r, delta, sigma, T, N, K)
+    t_L = time.time() - t0
+    lo, hi = confidence_interval(lb["L"], lb["se"], res["U"], res["se"])
+    point = 0.5 * (lb["L"] + res["U"])
+    print(f"\nResult   L = {lb['L']:.3f} (se {lb['se']:.4f}, {t_L:.1f}s)"
+          f"   U = {res['U']:.3f} (se {res['se']:.4f}, {t_U:.1f}s)")
+    print(f"         point estimate (L+U)/2 = {point:.3f}"
+          f"   95% CI = [{lo:.3f}, {hi:.3f}]")
+    print("Paper    L = 13.895   U = 13.903   point = 13.899"
+          "   95% CI = [13.880, 13.906]   literature 13.902")
