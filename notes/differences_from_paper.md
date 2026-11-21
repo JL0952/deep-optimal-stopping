@@ -63,8 +63,9 @@ Seconds per row (ranges over s0 = 90, 100, 110):
 - Our times are noisy because the laptop was also used for other work
   (for example d = 5, s0 = 110 trained in 336 s, the other d = 5 rows in
   about 525 s).
-- A quick test showed the Apple GPU (MPS) is about 1.5-2.5 times faster per
-  training step; not used for the table.
+- The Apple GPU (MPS) was not used for the table. In step 13 it trained a
+  d = 5 network with d + 40 nodes in about 2 minutes, against about 9 minutes
+  on the CPU for the table.
 
 ## 4. How close the results are
 
@@ -91,8 +92,12 @@ Seconds per row (ranges over s0 = 90, 100, 110):
   less tight. For d = 5 even U is slightly higher than the paper, because
   M is built from the same weaker rule.
 - Most likely cause: the untuned learning rate (point 2.2); a start of 0.05
-  is 50 times Adam's default. Only one training seed per row, so part of
-  the gap may also be run-to-run variation (to be checked in step 13).
+  is 50 times Adam's default.
+- Checked in step 13 (`results/sensitivity.csv`, d = 5, s0 = 100, Apple GPU):
+  with d + 40 nodes, three seeds give L = 26.092-26.100 (spread 0.008), all
+  about 0.06 below the paper's 26.156. So the gap is systematic, not bad luck
+  with one seed. With d + 100 nodes two of three seeds drop to about 25.97,
+  so larger networks are less stable with our learning rate.
 - Possible follow-up (optional, at the end): retrain d = 3, s0 = 100 with
   0.01 / 0.001 / 0.0001.
 
