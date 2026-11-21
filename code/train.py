@@ -52,7 +52,7 @@ def payoff_if_continue(nets, paths, g, start):
     """
     N = g.shape[1] - 1
     value = g[:, N].clone()
-    stop_date = torch.full((g.shape[0],), N, dtype=torch.long)
+    stop_date = torch.full((g.shape[0],), N, dtype=torch.long, device=g.device)
     for n in range(N - 1, start - 1, -1):
         stop = nets[n].decide(features_at(paths, g, n)) == 1
         value = torch.where(stop, g[:, n], value)
@@ -70,9 +70,15 @@ def learning_rate(step, steps):
 
 
 def train_networks(d, s0, r, delta, sigma, T, N, K,
-                   batch=8192, steps=None, hidden=None, seed=0, verbose=True):
+                   batch=8192, steps=None, hidden=None, seed=0, verbose=True,
+                   device="cpu"):
     """
     Train one StoppingNet per date n = 1, ..., N-1.
+
+    device : "cpu", "mps" (Apple GPU) or "cuda" (NVIDIA GPU). Only training
+             runs there; the returned networks are always on the CPU.
+             Random numbers differ between devices, so the trained weights
+             (and the bounds) differ slightly from a CPU run with the same seed.
 
     Returns a dict {n: trained network in eval mode}.
     """
@@ -84,7 +90,7 @@ def train_networks(d, s0, r, delta, sigma, T, N, K,
 
     for n in range(N - 1, 0, -1):
         t0 = time.time()
-        net = StoppingNet(d, hidden=hidden)
+        net = StoppingNet(d, hidden=hidden).to(device)
         opt = torch.optim.Adam(net.parameters())
         net.train()
 
@@ -94,7 +100,8 @@ def train_networks(d, s0, r, delta, sigma, T, N, K,
 
             path_seed += 1
             paths = simulate_paths(batch, d=d, s0=s0, r=r, delta=delta,
-                                   sigma=sigma, T=T, N=N, seed=path_seed)
+                                   sigma=sigma, T=T, N=N, seed=path_seed,
+                                   device=device)
             g = payoff_matrix(paths, K, r, T, N)
             later, _ = payoff_if_continue(nets, paths, g, n + 1)
 
@@ -111,7 +118,7 @@ def train_networks(d, s0, r, delta, sigma, T, N, K,
         if verbose:
             print(f"  date n = {n}: final batch reward = {-loss.item():7.3f}"
                   f"   time {time.time() - t0:5.1f}s")
-    return nets
+    return {n: net.cpu() for n, net in nets.items()}
 
 
 def save_networks(nets, path):
@@ -123,7 +130,7 @@ def save_networks(nets, path):
 
 def load_networks(path, d, hidden=None):
     """Load networks saved by save_networks; returned in eval mode."""
-    states = torch.load(path)
+    states = torch.load(path, map_location="cpu")
     nets = {}
     for n, state in states.items():
         net = StoppingNet(d, hidden=hidden)
@@ -134,7 +141,7 @@ def load_networks(path, d, hidden=None):
 
 
 def get_networks(d, s0, r, delta, sigma, T, N, K, seed=0, hidden=None,
-                 model_dir=MODEL_DIR):
+                 model_dir=MODEL_DIR, device="cpu"):
     """
     Load trained networks from disk if available, otherwise train and save.
     The training time is stored next to the weights in a small .json file.
@@ -146,11 +153,12 @@ def get_networks(d, s0, r, delta, sigma, T, N, K, seed=0, hidden=None,
     print(f"Training networks (will be saved to {path})")
     t0 = time.time()
     nets = train_networks(d, s0, r, delta, sigma, T, N, K,
-                          hidden=hidden, seed=seed)
+                          hidden=hidden, seed=seed, device=device)
     seconds = time.time() - t0
-    print(f"Training time {seconds:.1f}s")
+    print(f"Training time {seconds:.1f}s on {device}")
     save_networks(nets, path)
-    path.with_suffix(".json").write_text(json.dumps({"train_seconds": seconds}))
+    path.with_suffix(".json").write_text(
+        json.dumps({"train_seconds": seconds, "device": device}))
     return nets
 
 
@@ -161,10 +169,18 @@ def model_path(d, s0, seed=0, hidden=None, model_dir=MODEL_DIR):
 
 def training_seconds(d, s0, seed=0, hidden=None, model_dir=MODEL_DIR):
     """Training time recorded by get_networks, or None if not recorded."""
+    info = training_info(d, s0, seed, hidden, model_dir)
+    return info.get("train_seconds")
+
+
+def training_info(d, s0, seed=0, hidden=None, model_dir=MODEL_DIR):
+    """Contents of the .json file saved next to the weights ({} if missing)."""
     info = model_path(d, s0, seed, hidden, model_dir).with_suffix(".json")
     if not info.exists():
-        return None
-    return json.loads(info.read_text())["train_seconds"]
+        return {}
+    data = json.loads(info.read_text())
+    data.setdefault("device", "cpu")  # files written before device support
+    return data
 
 
 # ---------------------------------------------------------------------------
